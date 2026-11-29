@@ -1,156 +1,121 @@
-const http = require("http");
-const WebSocket = require("ws");
 
-const PORT = Number(process.env.PORT || 10000);
-const rooms = new Map();
+const http = require('http');
+const WebSocket = require('ws');
+
+const PORT = process.env.PORT || 10000;
 
 const server = http.createServer((req, res) => {
-  if (req.url === "/" || req.url === "/health") {
-    res.writeHead(200, {
-      "content-type": "application/json"
-    });
-    return res.end(JSON.stringify({
+  if (req.url === '/' || req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
       ok: true,
-      service: "fire-zone-server",
+      service: 'fire-zone-server',
       rooms: rooms.size
     }));
+    return;
   }
+
   res.writeHead(404);
-  res.end("Not found");
+  res.end('Not found');
 });
 
-const wss = new WebSocket.Server({
-  noServer: true,
-  maxPayload: 16384
-});
+const wss = new WebSocket.Server({ noServer: true });
+const rooms = new Map();
+let nextId = 1;
 
-function send(ws, data) {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(data));
-  }
-}
+server.on('upgrade', (req, socket, head) => {
+  console.log('[WS] Solicitud:', req.url);
 
-function broadcast(room, data, except) {
-  const message = JSON.stringify(data);
-  for (const client of room.values()) {
-    if (client.ws !== except &&
-        client.ws.readyState === WebSocket.OPEN) {
-      client.ws.send(message);
-    }
-  }
-}
-
-function remove(ws) {
-  if (!ws.roomCode || !ws.clientId) return;
-
-  const room = rooms.get(ws.roomCode);
-  if (!room) return;
-
-  room.delete(ws.clientId);
-  broadcast(room, {t:"l", i:ws.clientId});
-
-  if (room.size === 0) {
-    rooms.delete(ws.roomCode);
-  }
-}
-
-server.on("upgrade", (req, socket, head) => {
-  console.log("[WS] Solicitud:", req.url);
-
-  if (req.url !== "/" && req.url !== "/ws") {
-    console.log("[WS] Ruta rechazada");
+  if (req.url !== '/' && req.url !== '/ws') {
+    console.log('[WS] Ruta rechazada:', req.url);
     socket.destroy();
     return;
   }
 
   wss.handleUpgrade(req, socket, head, ws => {
-    wss.emit("connection", ws, req);
+    wss.emit('connection', ws, req);
   });
 });
 
-wss.on("connection", (ws) => {
-  console.log("[WS] Cliente conectado");
+wss.on('connection', (ws) => {
+  const id = String(nextId++);
+  let roomCode = null;
 
-  ws.on("message", raw => {
-    const rawText = raw.toString();
-    console.log("[WS] Mensaje:", rawText.slice(0,300));
+  console.log('[WS] Cliente conectado:', id);
+
+  ws.send(JSON.stringify({ t: 'ok', i: id }));
+
+  ws.on('message', raw => {
+    console.log('[WS] Mensaje:', raw.toString().slice(0, 300));
 
     let msg;
     try {
-      msg = JSON.parse(rawText);
+      msg = JSON.parse(raw.toString());
     } catch {
       return;
     }
 
-    if (!ws.roomCode) {
-      if (msg.t !== "join") return;
+    if (msg.t === 'join') {
+      roomCode = String(msg.c || 'default');
 
-      const code = String(msg.c || "").toUpperCase();
-      const role = String(msg.r || "");
-
-      if (!/^[A-Z0-9_-]{3,12}$/.test(code)) return;
-      if (!["host","guest","spec","p"].includes(role)) return;
-
-      let room = rooms.get(code);
-
-      if (!room) {
-        room = new Map();
-        rooms.set(code, room);
+      if (!rooms.has(roomCode)) {
+        rooms.set(roomCode, new Set());
       }
 
-      if (room.size >= 12) {
-        send(ws, {t:"err",m:"Sala llena"});
-        return;
-      }
+      const room = rooms.get(roomCode);
+      room.add(ws);
 
-      const id = Math.random().toString(36).slice(2,12);
-      ws.roomCode = code;
-      ws.clientId = id;
+      ws.send(JSON.stringify({
+        t: 's',
+        o: []
+      }));
 
-      room.set(id, {ws, presence:{}});
-      send(ws, {t:"ok",i:id});
-
-      const snapshot = {};
-      for (const [key, client] of room) {
-        if (key !== id) snapshot[key] = client.presence;
-      }
-
-      send(ws, {t:"s",o:snapshot});
-      broadcast(room,{t:"p",i:id,d:{}},ws);
+      console.log('[WS] Sala:', roomCode, 'Jugadores:', room.size);
       return;
     }
 
-    const room = rooms.get(ws.roomCode);
-    const client = room && room.get(ws.clientId);
-    if (!client) return;
+    if (msg.t === 'p' && roomCode) {
+      const room = rooms.get(roomCode);
+      if (!room) return;
 
-    if (msg.t === "p" && msg.d &&
-        typeof msg.d === "object" &&
-        !Array.isArray(msg.d)) {
-      client.presence = {
-        ...client.presence,
-        ...msg.d
-      };
-
-      broadcast(room,{
-        t:"p",
-        i:ws.clientId,
-        d:msg.d
-      },ws);
+      for (const client of room) {
+        if (client !== ws && client.readyState === WebSocket.OPEN) {
+          client.send(JSON.stringify({
+            t: 'p',
+            i: id,
+            d: msg.d
+          }));
+        }
+      }
     }
   });
 
-  ws.on("close", (code) => {
-    console.log("[WS] Desconectado:", code);
-    remove(ws);
+  ws.on('close', () => {
+    console.log('[WS] Cliente desconectado:', id);
+
+    if (!roomCode) return;
+
+    const room = rooms.get(roomCode);
+    if (!room) return;
+
+    room.delete(ws);
+
+    for (const client of room) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(JSON.stringify({ t: 'l', i: id }));
+      }
+    }
+
+    if (room.size === 0) {
+      rooms.delete(roomCode);
+    }
   });
 
-  ws.on("error", error => {
-    console.log("[WS] Error:", error.message);
-    remove(ws);
+  ws.on('error', err => {
+    console.log('[WS] Error:', err.message);
   });
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log("FIRE ZONE server listening on", PORT);
+server.listen(PORT, () => {
+  console.log('FIRE ZONE server listening on', PORT);
 });
